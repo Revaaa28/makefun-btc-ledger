@@ -36,7 +36,8 @@ DEFAULT_CONFIG = {
     "breadth_min_bp": 100,  # median asset return must be >= -breadth_min_bp
     "rearm": True,          # after an exit, require the dip to clear before buying again
     "stop_cooldown": 48,    # steps with no re-entry in an asset after a stop exit
-    "end_exit": True,       # sell everything on the second-to-last step
+    "end_exit": True,       # sell everything at the end of the window (see end_exit_from)
+    "end_exit_from": TOTAL_STEPS - 3,  # first end-exit step; re-issued every line until flat
     "buy_cutoff": 285,      # no new buys at or after this step index
     "fallback_step": 200,   # if nothing has filled by here, force one small trade
     "fallback_pct": 20,
@@ -79,6 +80,7 @@ class Bot:
         self.pos_peak = {a: 0 for a in UNIVERSE}
         self.riding = {a: False for a in UNIVERSE}
         self.pos_fallback = {a: False for a in UNIVERSE}
+        self.fb_exit_latched = {a: False for a in UNIVERSE}
         self.pos_rev = {a: False for a in UNIVERSE}
         self.rev_used = {a: False for a in UNIVERSE}
         self.armed = {a: True for a in UNIVERSE}
@@ -97,6 +99,14 @@ class Bot:
         if p is None:
             return
         if t != p["t"] + STEP_MS:
+            # Order died unfilled (no_candle): the asset had no candle at the
+            # fill step. If the dead order was an exit from a fallback position
+            # that is still open, latch the exit: the fallback is a small
+            # compliance trade that must not be left held just because its one
+            # exit order was killed by a candle gap — it keeps retrying on
+            # every following line until it is flat (see on_line).
+            if p["side"] == "sell" and self.qty[asset] > 0 and self.pos_fallback[asset]:
+                self.fb_exit_latched[asset] = True
             return  # order died unfilled
         if p["side"] == "buy":
             q = after_fee(p["spend"]) * QTY // o if o > 0 else 0
@@ -110,6 +120,7 @@ class Bot:
             self.riding[asset] = False
             self.pos_fallback[asset] = p["fallback"]
             self.pos_rev[asset] = p.get("rev", False)
+            self.fb_exit_latched[asset] = False
             self.filled_trades += 1
         else:
             sold = p["qty"]
@@ -129,6 +140,7 @@ class Bot:
                 self.riding[asset] = False
                 self.pos_fallback[asset] = False
                 self.pos_rev[asset] = False
+                self.fb_exit_latched[asset] = False
                 self.armed[asset] = False
                 if p["stop"]:
                     self.cooldown_until[asset] = idx + self.cfg["stop_cooldown"]
@@ -350,8 +362,24 @@ class Bot:
         if in_position:
             entry = self.entry[asset]
             y_bp = cfg["y_fb_bp"] if self.pos_fallback[asset] else cfg["y_bp"]
-            # end exit: sell on the second-to-last step, fills at the last open
-            if cfg["end_exit"] and idx == TOTAL_STEPS - 2:
+            # end exit: from end_exit_from on, sell whatever is still open on
+            # every line until the position is confirmed flat. The engine kills
+            # a pending order whose asset has no candle at the fill step
+            # (no_candle), so a single-shot exit decided on the second-to-last
+            # step dies silently if the final step gaps for this asset, and the
+            # position rides into the forced sale (stale close + the fee dip at
+            # the final equity point). Issuing the exit one step earlier puts
+            # the fill at the second-to-last step's open, before a final-step
+            # gap can bite; and if a fill step inside this zone gaps instead,
+            # the death is seen when the asset's next line arrives and the sell
+            # is simply re-issued there, while a fill is still possible.
+            if cfg["end_exit"] and idx >= cfg["end_exit_from"]:
+                return self._place_sell(asset, 100, e, c)
+            # fallback exit latch: an exit order for this fallback position
+            # died on a candle gap (see _resolve_pending) — keep trying to
+            # exit on every line until flat, even if the close has slipped
+            # back below the +y_fb target in the meantime.
+            if self.fb_exit_latched[asset] and self.pos_fallback[asset]:
                 return self._place_sell(asset, 100, e, c)
             # hard stop from entry
             if cfg["hs_bp"] > 0 and c * 10000 <= entry * (10000 - cfg["hs_bp"]):

@@ -43,9 +43,23 @@ replicated internally), one asset at a time.
 - **Target:** sell everything once the close reaches the entry fill price
   + 4%.
 - **Hard stop:** sell everything if the close falls 6% below the entry fill.
-- **End exit:** on the second-to-last step, sell whatever is still open so the
-  sale fills at the final step's open instead of taking the forced-sale fee
-  dip at the final equity point.
+- **End exit:** from three steps before the end onward, sell whatever is
+  still open, re-issuing the sale on every line until the position is
+  confirmed flat, so the exit fills before the final step instead of taking
+  the forced-sale fee dip at the final equity point.
+
+## Candle gaps — exits are retried, never assumed
+
+The engine kills a pending order outright if the asset has no candle at the
+step where it would fill (`no_candle`); the order is not deferred to the next
+candle. A one-shot exit decided just before such a gap therefore leaves the
+position open without any error surfacing. The bot treats every exit as
+unconfirmed until its own ledger replica shows the fill: the end exit is
+issued one step earlier than the last possible decision and re-issued on
+every subsequent line while the position is open, and if the guaranteed
+trade's exit order dies on a gap, that exit is latched — the bot keeps
+selling on every following line until the fallback position is flat, even if
+the price has slipped back below its exit target in the meantime.
 
 ## Equity guard
 
