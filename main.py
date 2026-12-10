@@ -42,12 +42,30 @@ DEFAULT_CONFIG = {
     "fallback_step": 200,   # if nothing has filled by here, force one small trade
     "fallback_pct": 20,
     "fallback_lookback": 16,
-    "y_fb_bp": 100,         # exit target for the fallback position
+    "y_fb_bp": 150,         # exit target for the fallback position
     "max_peak_age": 40,     # >0: dip buys only when the reference peak is this fresh
     "max_underwater": 0,    # >0: exit a position this many steps after entry if underwater
     "ts_fb_bp": 0,          # trailing stop applied to fallback positions only
-    "fb_positive": False,   # fallback waits for the strongest asset's trailing return >= 0
+    "fb_positive": True,    # fallback waits for a positive trailing return (see fb_pos_*)
     "fb_force_step": 250,   # ... but fires anyway at this step
+    "fb_pos_lookback": 24,  # positivity window for the fallback wait
+    "fb_pos_min_bp": 20,    # trailing return over fb_pos_lookback must be >= this
+    # --- v2: volatility-scaled dip threshold (relative + absolute terms)
+    "vol_scale": True,      # dip threshold scales with realised volatility
+    "vol_w1": 4,            # short realised-vol window (returns)
+    "vol_w2": 32,           # long realised-vol window (returns)
+    "x_min_bp": 280,        # threshold clamp, lower bound
+    "x_max_bp": 600,        # threshold clamp, upper bound
+    "vol_abs": True,        # threshold also scales with absolute vol level
+    "vol_abs_w": 64,        # absolute realised-vol window (returns)
+    "vol_ref_bp": 41,       # reference vol (bp) both vol terms are scaled by
+    # --- v2: drawdown-cluster sizing ladder (dip buys only)
+    "ladder_bp": (50, 150, 300),    # equity-drawdown rungs, bp below peak_e
+    "ladder_size": (85, 65, 45),    # buy size at each rung (else cfg size)
+    # --- v2: volatility size cap (dip buys only)
+    "vol_size_cap": True,   # size capped when absolute vol exceeds the reference
+    "vol_size_ref_bp": 0,   # 0 = use vol_ref_bp
+    "vol_size_min": 40,     # floor for the vol size cap
     "rev_d_bp": 0,          # >0: deep-dip reversal rule — buy a bounce this deep below the peak
     "rev_b_bp": 150,        # required bounce off the post-peak low, in bp
     "rev_size": 100,        # size of a reversal buy
@@ -219,6 +237,52 @@ class Bot:
                 return len(w) - 1 - i
         return None
 
+    def _vol_bp(self, asset, n):
+        """Mean absolute close-to-close return of the asset's last n returns,
+        in bp, integer math. Uses fewer returns early in the window; None
+        when there is no return to measure yet."""
+        h = self.closes[asset]
+        if len(h) < 2:
+            return None
+        w = h[-n - 1:] if n > 0 else h
+        rets = [abs(w[i] - w[i - 1]) * 10000 // w[i - 1]
+                for i in range(1, len(w)) if w[i - 1] > 0]
+        if not rets:
+            return None
+        return sum(rets) // len(rets)
+
+    def _dip_threshold_bp(self, asset):
+        """Dip depth (bp) currently required to enter this asset.
+
+        With vol scaling on, the base threshold is multiplied by the larger
+        of two volatility ratios: the asset's short-window realised vol over
+        its long-window vol (a volatility spike relative to its own recent
+        norm), and its absolute realised vol over a fixed reference vol (a
+        tape that is violent in absolute terms demands a deeper dip no
+        matter how uniform the violence is). The result is clamped to
+        [x_min_bp, x_max_bp]: in calm tape a shallower dip suffices, in
+        violent tape only a genuinely deep dislocation qualifies."""
+        x = self.cfg["x_bp"]
+        if not self.cfg["vol_scale"]:
+            return x
+        v1 = self._vol_bp(asset, self.cfg["vol_w1"])
+        v2 = self._vol_bp(asset, self.cfg["vol_w2"])
+        if v1 is None or v2 is None or v2 <= 0:
+            return x
+        mult = v1 * 1000000 // v2  # relative vol ratio, scaled by 1e6
+        if self.cfg["vol_abs"]:
+            va = self._vol_bp(asset, self.cfg["vol_abs_w"])
+            if va is not None and self.cfg["vol_ref_bp"] > 0:
+                ab = va * 1000000 // self.cfg["vol_ref_bp"]
+                if ab > mult:
+                    mult = ab
+        thr = x * mult // 1000000
+        if thr < self.cfg["x_min_bp"]:
+            thr = self.cfg["x_min_bp"]
+        if thr > self.cfg["x_max_bp"]:
+            thr = self.cfg["x_max_bp"]
+        return thr
+
     def _trailing_return_bp(self, asset, lookback):
         h = self.closes[asset]
         if len(h) <= lookback:
@@ -312,6 +376,41 @@ class Bot:
         while pct >= 20 and e * pct // 100 > avail:
             pct -= 1
         return pct if pct >= 20 else None
+
+    def _ladder_size(self, e):
+        """Buy size for a dip entry under the drawdown ladder: while equity
+        sits below its running peak, entries shrink rung by rung
+        (100 -> 85 -> 65 -> 45) instead of relying on the 5% equity guard
+        alone, so a cluster of entries inside one drawdown cannot stack a
+        full-size position on top of an already-damaged equity curve. Full
+        size returns automatically once equity recovers above the top rung."""
+        size = self.cfg["size"]
+        rungs = self.cfg["ladder_bp"]
+        if not rungs or self.peak_e <= 0:
+            return size
+        dd_bp = (self.peak_e - e) * 10000 // self.peak_e
+        for bp, sz in zip(rungs, self.cfg["ladder_size"]):
+            if dd_bp >= bp:
+                size = sz
+        return size
+
+    def _entry_size(self, asset, e):
+        """Dip-buy size: the drawdown ladder, additionally capped when the
+        asset's absolute realised volatility is above the reference vol —
+        in a violent tape the same dip is taken with less capital at risk,
+        so a position entered mid-storm cannot swing the whole equity curve
+        before the guard can react."""
+        size = self._ladder_size(e)
+        if self.cfg["vol_size_cap"]:
+            va = self._vol_bp(asset, self.cfg["vol_abs_w"])
+            ref = self.cfg["vol_size_ref_bp"] or self.cfg["vol_ref_bp"]
+            if va is not None and ref > 0 and va > ref:
+                cap = 100 * ref // va
+                if cap < self.cfg["vol_size_min"]:
+                    cap = self.cfg["vol_size_min"]
+                if cap < size:
+                    size = cap
+        return size
 
     def on_line(self, asset, t, o, c):
         hold = {"action": "hold"}
@@ -414,7 +513,7 @@ class Bot:
 
         # --- flat in this asset: entries
         ref = self._dip_reference(asset)
-        dipped = ref is not None and c * 10000 <= ref * (10000 - cfg["x_bp"])
+        dipped = ref is not None and c * 10000 <= ref * (10000 - self._dip_threshold_bp(asset))
         if not dipped:
             self.armed[asset] = True
         if idx >= self.lockout_until and idx < cfg["buy_cutoff"]:
@@ -444,7 +543,7 @@ class Bot:
                 and self._trend_ok(asset, c)
                 and self._breadth_ok(asset)
             ):
-                pct = self._buy_pct_for(cfg["size"], e)
+                pct = self._buy_pct_for(self._entry_size(asset, e), e)
                 if pct is not None:
                     self.armed[asset] = False
                     return self._place_buy(asset, pct, e)
@@ -457,8 +556,9 @@ class Bot:
             ):
                 positive_ok = True
                 if cfg["fb_positive"] and idx < cfg["fb_force_step"]:
-                    r = self._trailing_return_bp(asset, cfg["fallback_lookback"])
-                    positive_ok = r is not None and r >= 0
+                    lb = cfg["fb_pos_lookback"] or cfg["fallback_lookback"]
+                    r = self._trailing_return_bp(asset, lb)
+                    positive_ok = r is not None and r >= cfg["fb_pos_min_bp"]
                 if positive_ok:
                     pct = self._buy_pct_for(cfg["fallback_pct"], e)
                     if pct is not None:

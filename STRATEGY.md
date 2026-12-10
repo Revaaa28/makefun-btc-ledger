@@ -1,4 +1,9 @@
-# Strategy — Dip-and-Guard
+# Strategy — Dip-and-Guard v2
+
+v2 keeps the v1 core (fresh dips, breadth filter, guarded exits) and makes
+the entry rule volatility-aware: how deep a dip must be, and how much capital
+a dip entry may risk, both scale with the tape's realised volatility, and
+position size now also shrinks while equity is below its peak.
 
 ## What the bot is playing
 
@@ -24,7 +29,9 @@ the engine would reject for lack of cash.
 Per asset, the bot tracks the trailing peak close over the last 96 closes. A
 buy signal needs **all** of the following:
 
-- **Dip:** the close is at least 3% below that trailing peak.
+- **Dip:** the close is below that trailing peak by at least the current
+  volatility-scaled threshold (below). The base depth is 3%, clamped to
+  [2.8%, 6.0%].
 - **Fresh peak:** the peak itself was set within the last 40 steps. A dip from
   a stale peak is a slow bleed in a downtrend, not a correction — the bot
   ignores it.
@@ -35,8 +42,40 @@ buy signal needs **all** of the following:
   recovers above the trigger) before the asset can be bought again, so one
   position is never averaged into a continuing slide.
 
-A buy spends 100% of total holdings (subject to the engine's cash cap,
-replicated internally), one asset at a time.
+## Volatility-scaled threshold
+
+A fixed 3% dip means different things on different tapes: on a calm tape it
+is a rare dislocation worth taking at full size; on a violent tape 3%
+excursions are noise, and entering them at full size is how an equity curve
+picks up a deep drawdown mark before any exit rule can react. So the required
+dip depth is `base × max(relative vol, absolute vol)`, clamped to
+[2.8%, 6.0%]:
+
+- **Relative vol:** the asset's mean absolute close-to-close return over the
+  last 4 returns divided by the same measure over the last 32 returns — a
+  spike against the asset's own recent norm raises the bar.
+- **Absolute vol:** the mean absolute return over the last 64 returns
+  divided by a fixed reference of 0.41% per step. A tape that is violent
+  throughout (where the relative measure stays near 1 because the storm is
+  uniform) still raises the bar — this term is what stops the bot from
+  dip-buying its way down a uniformly wild sideways tape.
+
+## Sizing — drawdown ladder and volatility cap
+
+A buy spends up to 100% of total holdings (subject to the engine's cash cap,
+replicated internally), one asset at a time — but the size is reduced before
+the order is placed whenever risk is already elevated:
+
+- **Drawdown ladder:** while total equity is below its running peak, dip
+  entries shrink rung by rung — 85% at 0.5% below the peak, 65% at 1.5%,
+  45% at 3% — instead of relying on the 5% equity guard alone. Full size
+  returns only when equity recovers above the top rung, so a cluster of
+  entries inside one drawdown cannot stack full-size risk on a damaged
+  equity curve.
+- **Volatility cap:** when the asset's absolute realised vol is above the
+  0.41% reference, the entry size is capped at `100 × reference / vol`
+  (floored at 40%). In a storm the same dip is taken with less capital, so
+  the position's own swing cannot by itself stamp a deep drawdown mark.
 
 ## Exits
 
@@ -73,9 +112,12 @@ never-healing drawdown multiplier can do.
 
 At least one filled trade is required for prize eligibility. If nothing has
 filled by step 200, the bot buys 20% of the asset with the strongest trailing
-16-step return and exits it at +1% (or at the end exit). This keeps the entry
-eligible on flat or hostile tapes while risking only a small, tightly-exited
-position.
+16-step return and exits it at +1.5% (or at the end exit). Before step 250
+the fallback additionally waits until that asset's trailing 24-step return
+is at least +0.2%, so the compliance trade is not bought into an asset that
+is still sliding; at step 250 it fires regardless, so eligibility never
+depends on the wait. This keeps the entry eligible on flat or hostile tapes
+while risking only a small, tightly-exited position.
 
 ## Determinism
 
